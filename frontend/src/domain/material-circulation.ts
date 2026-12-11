@@ -5,6 +5,8 @@ const maxIntakeSize = 256 * 1024
 
 export type Format = (typeof formats)[number]
 export type Scope = (typeof scopes)[number]
+export const copyKinds = ['地点单件', '合件'] as const
+export type CopyKind = (typeof copyKinds)[number]
 export type Section = { id: string; text: string; format: Format; scope: Scope }
 export type Packet = {
   documentId: string
@@ -20,18 +22,51 @@ export type Copy = {
   counterparty: string
   sections: Section[]
   issuedAt: string
+  /** 按回传来件续审时办出的实件类型；普通签发件没有这个字段。 */
+  kind?: CopyKind
+  /** 这份实件续审的原签发件编号。 */
+  originalReference?: string
+  /** 合并或续办时采用的新日期所依据的已签实件编号。 */
+  basisReference?: string
 }
 export type Receipt = { reference: string; copyDigest: string; acknowledgedAt: string }
 export type Delivery = { copy: Copy; acknowledgedAt: string | null; archivedAt: string | null; receipt?: Receipt }
 export type ReturnedEdit = { reference: string; copyDigest: string; sectionId: string; replacement: string }
 export type ReplyRecord = { edit: ReturnedEdit; nextReference: string | null }
+export type Continuation = {
+  /** 办理这份续审所依据的实际来件。 */
+  edit: ReturnedEdit
+  kind: CopyKind
+  originalReference: string
+  basisReference: string
+  deliveryReference: string
+  createdAt: string
+  createdBy: string
+  confirmation: '待核' | '已核'
+  confirmedAt: string | null
+  confirmedBy: string
+}
+export type ContinuationOptions = {
+  kind: CopyKind
+  basisReference: string
+  issuedAt: string
+  operator?: string
+}
+export type ContinuationResult = { created: boolean; reference: string; kind: CopyKind }
+export type LocatedReturn = { edit: ReturnedEdit; delivery: Delivery; review: Review }
 export type Dispatch = {
   id: string
   recipient: string
   references: string[]
   createdAt: string
 }
-export type Docket = { reviews: Review[]; deliveries: Delivery[]; replies: ReplyRecord[]; dispatches: Dispatch[] }
+export type Docket = {
+  reviews: Review[]
+  deliveries: Delivery[]
+  replies: ReplyRecord[]
+  dispatches: Dispatch[]
+  continuations: Continuation[]
+}
 
 export const samplePacket: Packet = {
   documentId: 'HT-041', revision: 'R1', counterparty: '北岭设备合作方',
@@ -56,6 +91,14 @@ function record(value: unknown, label: string): Record<string, unknown> {
 function editionId(value: unknown, label: string): string {
   const id = text(value, label, 48)
   if (!/^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$/.test(id)) throw new Error(`${label}只能使用字母、数字、点、连字符和下划线`)
+  return id
+}
+
+/** 签发件编号形如「合同编号/版本」，其余字符规则与版本编号一致。 */
+function referenceId(value: unknown, label: string): string {
+  const id = text(value, label, 48)
+  const part = '[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*'
+  if (!new RegExp(`^${part}/${part}$`).test(id)) throw new Error(`${label}无效`)
   return id
 }
 
@@ -107,9 +150,14 @@ export function counterpartySections(packet: Packet): Section[] {
 
 export function loadDocket(storage: Storage): Docket {
   const saved = storage.getItem(storageKey)
-  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [] }
+  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [], continuations: [] }
   const docket = JSON.parse(saved) as Docket
-  return { ...docket, replies: docket.replies ?? [], dispatches: docket.dispatches ?? [] }
+  return {
+    ...docket,
+    replies: docket.replies ?? [],
+    dispatches: docket.dispatches ?? [],
+    continuations: docket.continuations ?? [],
+  }
 }
 
 export function updateDocket(storage: Storage, change: (current: Docket) => void): Docket {
@@ -178,10 +226,30 @@ export function readCopy(input: string): Copy {
   const raw = parseDocument(input, '交付件')
   const { documentId, revision, counterparty, sections } = parsePacket(raw)
   const reference = `${documentId}/${revision}`
-  if (raw.reference !== reference || sections.some(section => section.scope !== '对方可阅')) {
+  // 续办实件沿用原审阅版本，编号另带实件类型；普通签发件保持原编号。
+  if (typeof raw.reference !== 'string' || (raw.reference !== reference && !raw.reference.startsWith(`${reference}-`))) {
     throw new Error('该文件无法作为交付件查阅')
   }
-  return { reference, documentId, revision, counterparty, sections, issuedAt: timestamp(raw.issuedAt) }
+  if (sections.some(section => section.scope !== '对方可阅')) {
+    throw new Error('该文件无法作为交付件查阅')
+  }
+  return {
+    reference: raw.reference,
+    documentId,
+    revision,
+    counterparty,
+    sections,
+    issuedAt: timestamp(raw.issuedAt),
+    ...(raw.kind === undefined ? {} : { kind: copyKind(raw.kind) }),
+    ...(raw.originalReference === undefined ? {} : { originalReference: referenceId(raw.originalReference, '原签发件编号') }),
+    ...(raw.basisReference === undefined ? {} : { basisReference: referenceId(raw.basisReference, '新日期签发件编号') }),
+  }
+}
+
+function copyKind(value: unknown): CopyKind {
+  const kind = copyKinds.find(candidate => candidate === value)
+  if (!kind) throw new Error('实件类型无效')
+  return kind
 }
 
 export async function makeReceipt(copy: Copy): Promise<Receipt> {
@@ -238,6 +306,162 @@ export function saveReturnedEdit(docket: Docket, edit: ReturnedEdit) {
     known.reference === edit.reference && known.sectionId === edit.sectionId && known.replacement === edit.replacement,
   )
   if (!same) docket.replies.push({ edit, nextReference: null })
+}
+
+/**
+ * 从实际来件查回原签发件、对应的审阅记录和续审办理记录。
+ * 只凭来件自己的编号与摘要定位，不依赖当前选中的签发件。
+ */
+export function locateReturnedEdit(docket: Docket, edit: ReturnedEdit): LocatedReturn {
+  const delivery = docket.deliveries.find(item => item.copy.reference === edit.reference)
+  const review = docket.reviews.find(item => packetKey(item.packet) === edit.reference)
+  if (!delivery || !review) throw new Error('来件对应的签发件不在本机台账里，请先找回原签发记录')
+  if (!delivery.copy.sections.some(section => section.id === edit.sectionId)) {
+    throw new Error('来件引用的段落不在该签发件里')
+  }
+  return { edit, delivery, review }
+}
+
+export function continuationFor(docket: Docket, edit: ReturnedEdit): Continuation | undefined {
+  return docket.continuations.find(item =>
+    item.edit.reference === edit.reference &&
+    item.edit.sectionId === edit.sectionId &&
+    item.edit.replacement === edit.replacement,
+  )
+}
+
+/**
+ * 不先挑签发件，直接从收到的实际来件查回原件：按来件里的编号找到签发件，
+ * 再用该签发件的正文摘要核对来件确实出自它。
+ */
+export async function openReturnedEdit(docket: Docket, input: string): Promise<LocatedReturn> {
+  const raw = parseDocument(input, '修订回传')
+  const reference = typeof raw.reference === 'string' ? raw.reference : ''
+  const delivery = docket.deliveries.find(item => item.copy.reference === reference)
+  if (!delivery) throw new Error('来件对应的签发件不在本机台账里，请先找回原签发记录')
+  const edit = await verifyReturnedEdit(input, delivery.copy)
+  return locateReturnedEdit(docket, edit)
+}
+
+function withinOriginal(review: Review): boolean {
+  return review.state === '已签发' || review.state === '待审阅'
+}
+
+/**
+ * 按实际来件续办原审阅：地点单件（提供原审阅范围内的地点正文）或合件
+ * （同时补核地点并沿用原已签实件的新日期）。
+ * 同一来件只能办出一份实件，已经办过的再提交不产生新出件。
+ */
+export function continueFromReturn(
+  docket: Docket,
+  edit: ReturnedEdit,
+  options: ContinuationOptions,
+): ContinuationResult {
+  const located = locateReturnedEdit(docket, edit)
+  const kind = copyKind(options.kind)
+  const existing = continuationFor(docket, edit)
+  if (existing) {
+    if (existing.kind !== kind) {
+      throw new Error(`同一来件已经办出${existing.kind}，不能再办出另一种格式`)
+    }
+    return { created: false, reference: existing.deliveryReference, kind: existing.kind }
+  }
+  if (!withinOriginal(located.review)) throw new Error('原审阅已经办结，不能再续办实际来件')
+  const basis = findDelivery(docket, options.basisReference)
+  if (basis.copy.documentId !== located.delivery.copy.documentId) throw new Error('新日期所依据的实件不属于同一合同')
+  if (basis.copy.reference === located.delivery.copy.reference) throw new Error('请选择已经签出新日期的后续实件，不能沿用来件自身')
+  if (timestamp(options.issuedAt) < basis.copy.issuedAt) throw new Error('实件签发时间不能早于新日期所依据的实件')
+  // 原审阅里只补核一份地点正文，其余正文不得借新件重发。
+  const location = located.review.packet.sections.find(section => section.id === edit.sectionId)
+  if (!location || location.scope !== '对方可阅') throw new Error('这份来件只能补核原审阅中对方可阅的地点正文')
+  // 合件只并入新日期实件里对方可阅的正文：R2 的内部地点写法不随件交阅。
+  const basisSections = counterpartySections(basis.copy).filter(section => section.id !== location.id)
+  if (kind === '合件' && !basisSections.length) throw new Error('新日期实件没有可交付正文，无法合成合件')
+  const sections: Section[] = kind === '合件'
+    ? [{ ...location, text: edit.replacement }, ...basisSections]
+    : [{ ...location, text: edit.replacement }]
+  const reference = awaitableKey(docket, located.review.packet, location.id, kind)
+  const copy: Copy = {
+    reference,
+    documentId: located.delivery.copy.documentId,
+    revision: located.review.packet.revision,
+    counterparty: located.delivery.copy.counterparty,
+    sections,
+    issuedAt: timestamp(options.issuedAt),
+    kind,
+    originalReference: located.delivery.copy.reference,
+    basisReference: basis.copy.reference,
+  }
+  readCopy(JSON.stringify(copy))
+  docket.deliveries.push({ copy, acknowledgedAt: null, archivedAt: null })
+  docket.continuations.push({
+    edit,
+    kind,
+    originalReference: located.delivery.copy.reference,
+    basisReference: basis.copy.reference,
+    deliveryReference: reference,
+    createdAt: options.issuedAt,
+    createdBy: options.operator ?? '',
+    confirmation: '待核',
+    confirmedAt: null,
+    confirmedBy: '',
+  })
+  return { created: true, reference, kind }
+}
+
+/** 续办实件的编号：沿用原审阅版本，用实件类型区分，不占用后续修订版本号。 */
+function awaitableKey(docket: Docket, packet: Packet, sectionId: string, kind: CopyKind): string {
+  const base = `${packet.documentId}/${packet.revision}-${kind === '地点单件' ? 'LOC' : 'MERGED'}-${sectionId}`
+  if (!docket.deliveries.some(item => item.copy.reference === base)) return base
+  let suffix = 2
+  while (docket.deliveries.some(item => item.copy.reference === `${base}-${suffix}`)) suffix++
+  return `${base}-${suffix}`
+}
+
+export type ContinuationReview = { confirmation: '待核' | '已核'; reference: string; note: string }
+
+/**
+ * 另一位经办核对同一次办事的实际结果：可确认第一次办出的实件，
+ * 或暂留待核；不能借这次核对再办出另一种格式的地点件。
+ */
+export function reviewContinuation(
+  docket: Docket,
+  continued: Continuation,
+  decision: '确认' | '暂留',
+  date: string,
+  operator = '',
+): ContinuationReview {
+  const record = docket.continuations.find(item =>
+    item.edit.reference === continued.edit.reference &&
+    item.edit.sectionId === continued.edit.sectionId &&
+    item.edit.replacement === continued.edit.replacement,
+  )
+  if (!record) throw new Error('这份实际来件还没有续办记录')
+  if (record.confirmation === '已核') throw new Error('这次实际结果已经核对，不能重复核对')
+  if (decision !== '确认' && decision !== '暂留') throw new Error('请选择确认或暂留这次实际结果')
+  if (decision === '确认') {
+    const delivery = findDelivery(docket, record.deliveryReference)
+    if (!delivery.acknowledgedAt) throw new Error('还没收到第一份实际新件的收件回执，暂不能核回实际结果')
+    record.confirmation = '已核'
+    record.confirmedAt = timestamp(date)
+    record.confirmedBy = operator
+    // 第二份核对只记录第一位经办真正办出的实件，不新出一份地点件。
+    return { confirmation: '已核', reference: record.deliveryReference, note: '收件回执已能核回第一次的实际结果。' }
+  }
+  return { confirmation: '待核', reference: record.deliveryReference, note: '暂留待核，未改动实际出件。' }
+}
+
+/** 原经办换回原来件重开 R1 交付记录时看到的续审办理摘要。 */
+export function continuationLedger(docket: Docket, originalReference: string) {
+  return docket.continuations
+    .filter(item => item.originalReference === originalReference)
+    .map(item => ({
+      kind: item.kind,
+      reference: item.deliveryReference,
+      basisReference: item.basisReference,
+      confirmation: item.confirmation,
+      from: item.edit.sectionId,
+    }))
 }
 
 export function createRevisedPacket(docket: Docket, edit: ReturnedEdit, version: string): string {

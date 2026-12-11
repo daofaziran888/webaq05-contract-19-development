@@ -43,6 +43,15 @@
           <label class="desk-field">退回原因 <input v-model="reason" maxlength="1000" /></label>
           <button class="btn" type="button" @click="returnCurrent">退回材料</button>
         </template>
+        <div v-else-if="originalLedger.length" aria-label="这个审阅的续审记录">
+          <h4>按来件续审办出的实件</h4>
+          <ul class="reply-list">
+            <li v-for="item in originalLedger" :key="item.reference">
+              {{ item.kind }} · {{ item.reference }} · 新日期依据 {{ item.basisReference }} · {{ item.confirmation }}
+              <button class="btn" type="button" @click="deliveryKey = item.reference">查看实件</button>
+            </li>
+          </ul>
+        </div>
         <p v-else-if="current.reason">退回原因 {{ current.reason }}</p>
       </template>
     </section>
@@ -61,8 +70,20 @@
       <p v-else>还没有签发件。</p>
       <article v-if="delivery" aria-label="交付件">
         <p>{{ delivery.copy.reference }} · {{ delivery.copy.counterparty }}</p>
+        <p v-if="delivery.copy.kind">
+          实件类型 {{ delivery.copy.kind }} · 续审原件 {{ delivery.copy.originalReference }} · 新日期依据 {{ delivery.copy.basisReference }}
+        </p>
         <ContractSections :sections="delivery.copy.sections" />
+        <div v-if="deliveryLedger.length" aria-label="原来件的续审记录">
+          <h4>原来件的续审记录</h4>
+          <ul class="reply-list">
+            <li v-for="item in deliveryLedger" :key="item.reference">
+              {{ item.kind }} · {{ item.reference }} · 新日期依据 {{ item.basisReference }} · {{ item.confirmation }}
+            </li>
+          </ul>
+        </div>
         <p v-if="delivery.acknowledgedAt">已登记收件回执<span v-if="delivery.receipt">（文件已核对）</span></p>
+        <p v-else>交付未确认</p>
         <p v-if="delivery.archivedAt">已归档</p>
         <div class="desk-actions">
           <button class="btn" type="button" @click="downloadCopy(delivery.copy)">下载交付件</button>
@@ -92,6 +113,52 @@
         </li>
       </ul>
     </section>
+    <section class="desk-panel" aria-labelledby="inbound-title">
+      <h3 id="inbound-title">按回传来件查原件</h3>
+      <p>手上有收件人交回的实际来件时，不必先挑签发件：载入来件即可找回原签发件、对应的审阅记录和可继续办理的地方。</p>
+      <label>选择回传来件 <input type="file" accept="application/json,.json" @change="openInboundReturn" /></label>
+      <template v-if="inboundDelivery">
+        <p>
+          原件 {{ inboundDelivery.copy.reference }} · {{ inboundDelivery.copy.counterparty }} ·
+          审阅状态 {{ inboundReview?.state }} · 实件交付{{ inboundDelivery.acknowledgedAt ? '已确认' : '未确认' }}
+        </p>
+        <p v-if="inboundEdit">
+          来件提出的段落 {{ inboundEdit.sectionId }}（{{ inboundEdit.replacement }}）
+        </p>
+        <div v-for="pair in scopeChecks" :key="pair.label">
+          {{ pair.label }}：{{ pair.detail }}
+        </div>
+        <div v-if="inboundContinuation" aria-label="这份来件的续办记录">
+          <p>
+            {{ inboundContinuation.kind }} · {{ inboundContinuation.deliveryReference }} ·
+            新日期依据 {{ inboundContinuation.basisReference }} · {{ inboundContinuation.confirmation }}
+          </p>
+          <div class="desk-actions">
+            <button class="btn" type="button" @click="confirmResult('确认')">核回第一次的实际结果</button>
+            <button class="btn" type="button" @click="confirmResult('暂留')">暂留待核</button>
+            <button class="btn" type="button" @click="openFirstResult">查看第一份实际新件</button>
+          </div>
+        </div>
+        <form v-else-if="inboundEdit" @submit.prevent="issueContinuation">
+          <label class="desk-field">实件类型
+            <select v-model="continuationKind">
+              <option value="地点单件">地点单件（按原审阅版本单独交出地点）</option>
+              <option value="合件">合件（补核地点并沿用已签新日期）</option>
+            </select>
+          </label>
+          <label class="desk-field">新日期所依据的已签实件
+            <select v-model="continuationBasis" required>
+              <option value="">请选择</option>
+              <option v-for="item in sameDocumentDeliveries" :key="item.copy.reference" :value="item.copy.reference">
+                {{ item.copy.reference }} · {{ item.copy.counterparty }}
+              </option>
+            </select>
+          </label>
+          <label class="desk-field">经办人 <input v-model="operator" maxlength="40" /></label>
+          <button class="btn primary" type="submit">按实际来件提交</button>
+        </form>
+      </template>
+    </section>
     <section v-if="delivery" class="desk-panel" aria-labelledby="reply-title">
       <h3 id="reply-title">办理修订回传</h3>
       <label>选择修订回传文件 <input type="file" accept="application/json,.json" @change="readReplyFile" /></label>
@@ -116,13 +183,14 @@ import { useRoute } from 'vue-router'
 import { listRows } from '@/data/local-store'
 import ContractSections from '@/components/ContractSections.vue'
 import {
-  acknowledge, archiveCopy, counterpartySections, createRevisedPacket, downloadCopy, downloadDispatch, issue, loadDocket,
-  packetKey, readPacket, recordReceipt, register, registerDispatch, returnForChange, samplePacket, saveReturnedEdit, updateDocket,
-  verifyReceipt, verifyReturnedEdit,
+  acknowledge, archiveCopy, continuationFor, continuationLedger, continueFromReturn, counterpartySections,
+  createRevisedPacket, downloadCopy, downloadDispatch, issue, loadDocket, openReturnedEdit, packetKey, readPacket,
+  recordReceipt, register, registerDispatch, returnForChange, reviewContinuation, samplePacket, saveReturnedEdit,
+  updateDocket, verifyReceipt, verifyReturnedEdit,
 } from '@/domain/material-circulation'
-import type { Docket, ReturnedEdit } from '@/domain/material-circulation'
+import type { CopyKind, Docket, LocatedReturn, ReturnedEdit } from '@/domain/material-circulation'
 
-const docket = ref<Docket>({ reviews: [], deliveries: [], replies: [], dispatches: [] })
+const docket = ref<Docket>({ reviews: [], deliveries: [], replies: [], dispatches: [], continuations: [] })
 const route = useRoute()
 const input = ref('')
 const message = ref('')
@@ -131,9 +199,40 @@ const reviewKey = ref('')
 const deliveryKey = ref('')
 const dispatchId = ref('')
 const dispatchReferences = ref<string[]>([])
+const inbound = ref<Partial<LocatedReturn>>({})
+const continuationKind = ref<CopyKind>('地点单件')
+const continuationBasis = ref('')
+const operator = ref('')
 const current = computed(() => docket.value.reviews.find(review => packetKey(review.packet) === reviewKey.value))
 const visibleSections = computed(() => current.value ? counterpartySections(current.value.packet) : [])
 const delivery = computed(() => docket.value.deliveries.find(item => item.copy.reference === deliveryKey.value))
+const inboundDelivery = computed(() => inbound.value.delivery)
+const inboundEdit = computed(() => inbound.value.edit)
+const inboundReview = computed(() => inbound.value.review)
+const inboundContinuation = computed(() =>
+  inbound.value.edit ? continuationFor(docket.value, inbound.value.edit) : undefined,
+)
+const deliveryLedger = computed(() => deliveryKey.value ? continuationLedger(docket.value, deliveryKey.value) : [])
+const originalLedger = computed(() => reviewKey.value ? continuationLedger(docket.value, reviewKey.value) : [])
+const sameDocumentDeliveries = computed(() => inboundDelivery.value
+  ? docket.value.deliveries.filter(item => item.copy.documentId === inboundDelivery.value?.copy.documentId &&
+    item.copy.reference !== inboundDelivery.value?.copy.reference)
+  : [])
+const scopeChecks = computed(() => {
+  const continued = inboundContinuation.value
+  if (!continued) return []
+  const basis = docket.value.deliveries.find(item => item.copy.reference === continued.basisReference)
+  if (continued.kind === '合件') {
+    return [{
+      label: '合件核验范围',
+      detail: `补核地点与已签新日期 ${continued.basisReference}（${basis?.copy.sections.length ?? 0} 段）一并核验`,
+    }]
+  }
+  return [
+    { label: '地点单件核验范围', detail: `只含补核地点 ${continued.edit.sectionId}，须与已签新日期 ${continued.basisReference} 分别核验` },
+    { label: '新日期另行核验', detail: basis ? `按 ${basis.copy.reference} 单独核对新日期` : '找不到新日期依据的实件' },
+  ]
+})
 
 const replies = computed(() => docket.value.replies.filter(item => item.edit.reference === deliveryKey.value))
 
@@ -243,18 +342,87 @@ async function checkReceiptFile(event: Event) {
 async function readReplyFile(event: Event) {
   const target = event.target as HTMLInputElement
   const file = target.files?.[0]
-  const copy = delivery.value?.copy
-  if (!copy || !file) return
+  if (!file) return
   try {
     if (file.size > 16 * 1024) throw new Error('修订回传文件超过 16 KiB')
-    const edit = await verifyReturnedEdit(await file.text(), copy)
-    if (deliveryKey.value !== copy.reference) throw new Error('签发件已切换，请重新选择回传文件')
-    change(data => saveReturnedEdit(data, edit), '修订回传已登记。')
+    const contents = await file.text()
+    const copy = delivery.value?.copy
+    if (copy) {
+      // 当前选中的签发件若对不上，就按来件本身找回原件，而不是直接报不匹配。
+      try {
+        const edit = await verifyReturnedEdit(contents, copy)
+        change(data => saveReturnedEdit(data, edit), '修订回传已登记。')
+        return
+      } catch (error) {
+        if (!(error instanceof Error) || !/不匹配/.test(error.message)) throw error
+      }
+    }
+    await locateInbound(contents)
   } catch (error) {
     message.value = error instanceof Error ? error.message : '修订回传无法办理'
   } finally {
     target.value = ''
   }
+}
+
+async function openInboundReturn(event: Event) {
+  const target = event.target as HTMLInputElement
+  const file = target.files?.[0]
+  if (!file) return
+  try {
+    if (file.size > 16 * 1024) throw new Error('修订回传文件超过 16 KiB')
+    await locateInbound(await file.text())
+  } catch (error) {
+    message.value = error instanceof Error ? error.message : '回传来件无法打开'
+  } finally {
+    target.value = ''
+  }
+}
+
+async function locateInbound(contents: string) {
+  const located = await openReturnedEdit(docket.value, contents)
+  inbound.value = located
+  continuationKind.value = '地点单件'
+  continuationBasis.value = ''
+  reviewKey.value = packetKey(located.review.packet)
+  deliveryKey.value = located.delivery.copy.reference
+  reason.value = ''
+  message.value = `已从来件找回原件 ${located.delivery.copy.reference}。`
+}
+
+function issueContinuation() {
+  if (!inboundEdit.value) return
+  const edit = inboundEdit.value
+  let feedback = ''
+  if (change(data => {
+    const result = continueFromReturn(data, edit, {
+      kind: continuationKind.value,
+      basisReference: continuationBasis.value,
+      issuedAt: new Date().toISOString(),
+      operator: operator.value,
+    })
+    feedback = result.created
+      ? `已按实际来件办出${result.kind} ${result.reference}。`
+      : `这份来件已经办出${result.kind} ${result.reference}，没有产生新出件。`
+  }, '')) {
+    message.value = feedback
+    deliveryKey.value = inboundContinuation.value?.deliveryReference
+      || docket.value.continuations.find(item => item.edit.sectionId === edit.sectionId)?.deliveryReference
+      || deliveryKey.value
+  }
+}
+
+function confirmResult(decision: '确认' | '暂留') {
+  const record = inboundContinuation.value
+  if (!record) return
+  change(data => {
+    const result = reviewContinuation(data, record, decision, new Date().toISOString(), operator.value)
+    message.value = result.note
+  }, '')
+}
+function openFirstResult() {
+  const record = inboundContinuation.value
+  if (record) deliveryKey.value = record.deliveryReference
 }
 
 function revise(edit: ReturnedEdit, event: Event) {

@@ -13,6 +13,11 @@
     <article v-if="copy" aria-label="收到的交付件">
       <h3>{{ copy.reference }}</h3>
       <p>交付对象 {{ copy.counterparty }}</p>
+      <p v-if="copy.kind">实件类型 {{ copy.kind }}</p>
+      <p v-if="copy.kind === '合件'">核验范围：补核地点与已签新日期（依据 {{ copy.basisReference }}）须一并核验。</p>
+      <p v-else-if="copy.kind === '地点单件'">
+        核验范围：本件只含补核地点，须与已签新日期（依据 {{ copy.basisReference }}）分别核验。
+      </p>
       <ContractSections :sections="copy.sections" />
       <button class="btn primary" type="button" :disabled="busy" @click="confirm">下载收件回执</button>
       <form class="reply-form" @submit.prevent="returnEdit">
